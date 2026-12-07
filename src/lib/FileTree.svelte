@@ -8,6 +8,8 @@
   export let entries: FileEntryType[] = [];
   export let selectedPath: string | null = null;
   export let fileName: string = '';
+  export let changeContext: 'source' | 'comparison' = 'source';
+  export let folderChangeCounts: Map<string, number> = new Map();
   export let sourceChanges: SourceChange[] = [];
   export let modifiedPaths: Set<string> = new Set();
 
@@ -167,6 +169,8 @@
     {#each treeRoots as node (nodeId(node))}
       <FileTreeNode
         {node}
+        {changeContext}
+        {folderChangeCounts}
         {selectedPath}
         expandedKeys={visibleExpandedKeys}
         {modifiedPaths}

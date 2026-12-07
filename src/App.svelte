@@ -2,6 +2,8 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { droppedSource, pickSourceFile, type SourceFileHandle } from './lib/sourceFile';
   import { createSourceSession } from './lib/sourceSession';
+  import PackageComparison from './lib/PackageComparison.svelte';
+  import { snapshotEditedPackage, type ComparisonInput } from './lib/packageComparison';
   import SourceDiffPanel from './lib/SourceDiffPanel.svelte';
   import { sourceReloadPath, sourcePreviewChange, type SourcePreviewChange, type SourceChange } from './lib/sourceChanges';
   import DropZone from './lib/DropZone.svelte';
@@ -14,7 +16,7 @@
   import { createEditorSearchSession } from './lib/editorSearch';
   import { initShortcuts } from './lib/shortcuts';
   import { loadSettings, parseAutoCollapseTags } from './lib/settings';
-  import { ACCEPT_OFFICE } from './lib/constants';
+  import { ACCEPT_OFFICE, isSupportedOfficeFile } from './lib/constants';
   import { createPackageIndex } from './lib/packageIndex';
   import { getRoute, pushRoute, pushToBase, replaceRoute, replaceToBase } from './lib/routeHistory';
   import { isImagePath, loadOfficeFile, repackAndDownload, type FileEntry } from './lib/ooxml';
@@ -32,6 +34,13 @@
     packageIndex = createPackageIndex(list);
   }
   let fileName = '';
+  let comparisonFiles: [ComparisonInput, ComparisonInput] | null = null;
+  let comparisonPreparing = false;
+  let comparisonRequest = 0;
+  let compareWithInput: HTMLInputElement;
+  let comparisonReturn: { route: ReturnType<typeof getRoute>; position: typeof restoreView } | null = null;
+  let comparisonSelection: File[] = [];
+  let compareInput: HTMLInputElement;
   let searchSession = createEditorSearchSession();
   const source = createSourceSession();
   $: sourceStatus = $source.status;
@@ -41,6 +50,7 @@
   $: sourceChangesError = $source.error;
   $: sourceRequestBusy = $source.busy;
   $: sourceNotice = $source.notice;
+  let sourceSearchSessions = { left: createEditorSearchSession(), right: createEditorSearchSession() };
   let sourceDiffPanel: SourceDiffPanel | null = null;
   let sourceDiff: { change: SourcePreviewChange; before: JSZip; after: JSZip } | null = null;
 
@@ -78,20 +88,23 @@
   let previewEditorView: { top: number; left: number; anchor: number; head: number } | null = null;
 
   function stopWatchingSource() {
+    comparisonRequest++;
+    comparisonPreparing = false;
     source.stop();
+    sourceSearchSessions = { left: createEditorSearchSession(), right: createEditorSearchSession() };
     sourceDiff = null;
     previewEditorView = null;
     showSourceConfirm = false;
   }
 
   async function reloadSource(file: File, isCurrent: () => boolean, discard = false): Promise<JSZip | null> {
-    if (!isCurrent() || saving || loading || discardResolver || showSettingsPanel || document.querySelector('dialog[open]')) return null;
+    if (!isCurrent() || comparisonFiles || comparisonPreparing || saving || loading || discardResolver || showSettingsPanel || document.querySelector('dialog[open]')) return null;
     if (!discard && hasUnexportedChanges) return null;
     const editsAtStart = editGeneration;
     try {
       const result = await loadOfficeFile(file);
       if (!isCurrent()) { revokePreviewUrls(result.entries); return null; }
-      if (saving || loading || editGeneration !== editsAtStart || (!discard && hasUnexportedChanges)) {
+      if (comparisonFiles || comparisonPreparing || saving || loading || editGeneration !== editsAtStart || (!discard && hasUnexportedChanges)) {
         revokePreviewUrls(result.entries);
         return null;
       }
@@ -156,33 +169,107 @@
   }
 
   function onHomeDragEnter(event: DragEvent) {
-    if (hasFile || !event.dataTransfer?.types.includes('Files')) return;
+    if (hasFile || comparisonFiles || !event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
     homeDragDepth++;
     homeDragging = true;
   }
 
   function onHomeDragOver(event: DragEvent) {
-    if (hasFile || !event.dataTransfer?.types.includes('Files')) return;
+    if (hasFile || comparisonFiles || !event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = loading ? 'none' : 'copy';
   }
 
   function onHomeDragLeave(event: DragEvent) {
-    if (hasFile || !event.dataTransfer?.types.includes('Files')) return;
+    if (hasFile || comparisonFiles || !event.dataTransfer?.types.includes('Files')) return;
     homeDragDepth = Math.max(0, homeDragDepth - 1);
     homeDragging = homeDragDepth > 0;
   }
 
   function onHomeDrop(event: DragEvent) {
-    if (hasFile) return;
     const data = event.dataTransfer;
     if (!data?.files.length) { resetHomeDrag(); return; }
     event.preventDefault();
     resetHomeDrag();
+    if (hasFile || comparisonFiles || loading || saving) return;
+    const files = Array.from(data.files);
+    if (files.length > 1 || comparisonSelection.length) { selectComparisonFiles(files); return; }
     void droppedSource(data).then(source => {
       if (source) return onDrop(new CustomEvent('drop', { detail: source }));
     }).catch(() => { error = 'Unable to read dropped file.'; });
+  }
+
+  function selectComparisonFiles(files: File[]) {
+    const next = files.length === 2 ? files : [...comparisonSelection, ...files];
+    if (next.length > 2) { error = 'Choose exactly two files to compare.'; return; }
+    if (next.some(file => !isSupportedOfficeFile(file.name))) { error = 'Choose supported Office XML packages.'; return; }
+    error = '';
+    if (next.length === 2) {
+      comparisonFiles = [next[0], next[1]];
+      comparisonSelection = [];
+      replaceToBase();
+    } else comparisonSelection = next;
+  }
+
+  function onCompareInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (files.length) selectComparisonFiles(files);
+  }
+
+  async function compareWith(file: File) {
+    if (!zip || comparisonFiles || comparisonPreparing || loading || saving || sourceRequestBusy) return;
+    if (!isSupportedOfficeFile(file.name)) { error = 'Choose a supported Office XML package.'; return; }
+    const original = zip;
+    const request = ++comparisonRequest;
+    comparisonPreparing = true;
+    error = '';
+    try {
+      // Copy entries before awaiting: comparison never writes into the live workspace.
+      const snapshot = await snapshotEditedPackage(original, entries.map(entry => ({ ...entry })), fileName);
+      if (request !== comparisonRequest || zip !== original) return;
+      comparisonReturn = { route: getRoute(), position: xmlEditor?.captureView() ?? null };
+      sourceDiffPanel?.prepareToHide();
+      comparisonFiles = [snapshot, file];
+      replaceToBase();
+    } catch {
+      if (request === comparisonRequest) error = 'Unable to prepare comparison. Your edits are preserved.';
+    } finally {
+      if (request === comparisonRequest) comparisonPreparing = false;
+    }
+  }
+
+  async function openCompareWith() {
+    if (comparisonPreparing || loading || saving || sourceRequestBusy) return;
+    const original = zip;
+    const picked = await pickSourceFile();
+    if (zip !== original || !original || comparisonFiles) return;
+    if (picked === undefined) compareWithInput.click();
+    else if (picked) await compareWith(picked.file);
+  }
+
+  function onCompareWithInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (file) void compareWith(file);
+  }
+
+  function closeComparison() {
+    const returning = comparisonReturn;
+    comparisonFiles = null;
+    comparisonReturn = null;
+    comparisonSelection = [];
+    error = '';
+    if (returning?.route) replaceRoute(returning.route.path, returning.route.view);
+    else replaceToBase();
+    if (returning) void tick().then(() => {
+      if (comparisonFiles || !zip) return;
+      if (sourceDiff) sourceDiffPanel?.focusComparison();
+      else xmlEditor?.focusEditor(returning.position);
+    });
   }
 
   let dragging = false;
@@ -284,6 +371,7 @@
   }
 
   function onPopState() {
+    if (comparisonFiles) { closeComparison(); return; }
     restoreView = null;
     applyRouteToState();
   }
@@ -291,7 +379,7 @@
   onMount(() => {
     saveShortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘S' : 'Ctrl+S';
     teardownShortcuts = initShortcuts({
-      hasFile: () => zip !== null && entries.length > 0,
+      hasFile: () => comparisonFiles !== null || (zip !== null && entries.length > 0),
       isModalOpen: () => showSettingsPanel || discardResolver !== null || document.querySelector('dialog[open]') !== null,
       onSave: handleSaveShortcut,
     });
@@ -366,6 +454,7 @@
     if (loading || saving) return;
     if (!(await confirmDiscard()) || loading || saving) return;
     const file = event.detail.file;
+    comparisonSelection = [];
     error = '';
     notice = '';
     loading = true;
@@ -444,6 +533,7 @@
   }
 
   function handleSaveShortcut() {
+    if (comparisonFiles) return;
     if (saving || loading) return;
     if (!hasUnexportedChanges) {
       showNotice('No unexported changes.');
@@ -471,6 +561,7 @@
 
   async function openFileInput() {
     if (loading || saving) return;
+    if (comparisonSelection.length) { compareInput.click(); return; }
     const source = await pickSourceFile();
     if (source === null) return;
     if (source) { await onDrop(new CustomEvent('drop', { detail: source })); return; }
@@ -582,7 +673,11 @@
   class="hidden"
 />
 
-<main class="relative m-0 p-0 min-h-screen h-full flex flex-col bg-bg-base" class:select-none={dragging || !hasFile}>
+<input bind:this={compareInput} type="file" class="hidden" accept={ACCEPT_OFFICE} multiple on:change={onCompareInputChange} />
+
+<input bind:this={compareWithInput} type="file" class="hidden" accept={ACCEPT_OFFICE} on:change={onCompareWithInputChange} />
+
+<main class="relative m-0 p-0 min-h-screen h-full flex flex-col bg-bg-base" class:select-none={dragging || (!hasFile && !comparisonFiles)}>
   {#if showSourceConfirm}
     <DiscardChangesDialog
       title="Source file changed"
@@ -599,6 +694,10 @@
     onClose={() => (showSettingsPanel = false)}
     onSave={(settings) => { settingsSnapshot = settings; }}
   />
+  {#if comparisonFiles}
+    <PackageComparison files={comparisonFiles} returnToEditor={!!comparisonReturn} onClose={closeComparison} />
+  {/if}
+  <div class="flex-1 min-h-0 flex flex-col" style:display={comparisonFiles ? 'none' : 'flex'} inert={!!comparisonFiles} aria-hidden={comparisonFiles ? 'true' : undefined}>
   {#if !hasFile}
     <div class="absolute bottom-0 left-0 z-10 flex items-center h-12 box-border px-3">
       <button type="button" class="toolbar-utility h-9 w-9 p-0 inline-flex items-center justify-center" aria-label="Settings" title="Settings" on:click={() => (showSettingsPanel = true)}>
@@ -612,7 +711,9 @@
           <h1 class="home-title m-0 text-text-primary">OOXML Viewer</h1>
           <p class="mt-3 mb-0 text-sm leading-relaxed text-text-secondary">Explore and edit the structure of Office files.</p>
         </div>
-        <DropZone dragging={homeDragging} on:click={openFileInput} />
+        <DropZone dragging={homeDragging} busy={loading} pendingFileName={comparisonSelection[0]?.name ?? ''}
+          on:click={openFileInput} on:compare={() => compareInput.click()}
+          on:cancelCompare={() => { comparisonSelection = []; error = ''; }} />
         <p class="mt-4 mb-0 text-xs text-text-secondary">Files stay in your browser.</p>
       </div>
       {#if loading}
@@ -647,6 +748,13 @@
       </div>
       <div class="shrink-0 flex items-center gap-3">
         <div class="flex items-center gap-1.5" role="group" aria-label="File actions">
+          <button type="button" class="toolbar-utility h-9 px-3 text-sm inline-flex items-center gap-2"
+            disabled={comparisonPreparing || saving || loading || sourceRequestBusy}
+            title="Compare the current package, including your edits, with another file"
+            on:click={openCompareWith}>
+            <span class="i-tabler-arrows-diff w-5 h-5 shrink-0" aria-hidden="true"></span>
+            {comparisonPreparing ? 'Preparing…' : 'Compare with…'}
+          </button>
           <button
             class="toolbar-download h-9 px-3 text-sm font-medium inline-flex items-center gap-2"
             class:has-changes={hasUnexportedChanges}
@@ -722,7 +830,7 @@
         {:else}
           <XmlEditor
             bind:this={xmlEditor}
-            active={!sourceDiff}
+            active={!sourceDiff && !comparisonFiles}
             {restoreView}
             path={selectedPath}
             content={editorContent}
@@ -743,9 +851,10 @@
       </div>
       {#if sourceDiff}
         {#key sourceDiff.change.path}
-          <SourceDiffPanel bind:this={sourceDiffPanel} change={sourceDiff.change} before={sourceDiff.before} after={sourceDiff.after} onClose={closeSourceDiff} />
+          <SourceDiffPanel active={!comparisonFiles} bind:this={sourceDiffPanel} change={sourceDiff.change} before={sourceDiff.before} after={sourceDiff.after} sessions={sourceSearchSessions} onClose={closeSourceDiff} />
         {/key}
       {/if}
     </div>
   {/if}
+  </div>
 </main>

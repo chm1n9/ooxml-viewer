@@ -4,10 +4,12 @@ import type { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
 export function changeNavigation(state: EditorState) {
-  const chunks = getChunks(state)?.chunks ?? [];
+  const diff = getChunks(state);
+  const chunks = diff?.chunks ?? [];
+  const sideA = diff?.side === 'a';
   const head = state.selection.main.head;
-  const active = chunks.findIndex(chunk => head >= chunk.fromB
-    && (chunk.fromB === chunk.toB ? head === chunk.fromB : head < chunk.toB));
+  const active = chunks.findIndex(chunk => head >= (sideA ? chunk.fromA : chunk.fromB)
+    && ((sideA ? chunk.fromA === chunk.toA : chunk.fromB === chunk.toB) ? head === (sideA ? chunk.fromA : chunk.fromB) : head < (sideA ? chunk.toA : chunk.toB)));
   return { chunks, active };
 }
 
@@ -15,18 +17,19 @@ export function changeTarget(state: EditorState, direction: -1 | 1): number | nu
   const { chunks, active } = changeNavigation(state);
   if (!chunks.length) return null;
   const head = state.selection.main.head;
+  const start = (chunk: typeof chunks[number]) => getChunks(state)?.side === 'a' ? chunk.fromA : chunk.fromB;
   let index: number;
   if (active >= 0) index = (active + direction + chunks.length) % chunks.length;
   else if (direction === 1) {
-    index = chunks.findIndex(chunk => chunk.fromB > head);
+    index = chunks.findIndex(chunk => start(chunk) > head);
     if (index < 0) index = 0;
   } else {
     index = chunks.length - 1;
     for (let i = chunks.length - 1; i >= 0; i--) {
-      if (chunks[i].fromB < head) { index = i; break; }
+      if (start(chunks[i]) < head) { index = i; break; }
     }
   }
-  return Math.min(chunks[index].fromB, state.doc.length);
+  return Math.min(start(chunks[index]), state.doc.length);
 }
 
 export function navigateChange(view: EditorView, direction: -1 | 1): void {

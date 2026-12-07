@@ -19,7 +19,7 @@ export function isImagePath(name: string): boolean {
   return IMAGE_EXTENSIONS.test(name);
 }
 
-function imageMimeType(path: string): string {
+export function imageMimeType(path: string): string {
   const ext = path.slice(path.lastIndexOf('.')).toLowerCase();
   return IMAGE_MIME[ext] ?? 'application/octet-stream';
 }
